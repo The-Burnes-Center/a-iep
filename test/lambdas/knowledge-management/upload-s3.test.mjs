@@ -531,3 +531,156 @@ describe('request hardening', () => {
         }
     });
 });
+
+// The browser PUTs straight to S3, so when that PUT fails the server never
+// hears why. 2026-12-08: a parent's upload failed three times in prod and the
+// only trace was a CORS preflight in CloudTrail. The upload page now reports
+// what it saw, and this is the one line that records it.
+describe('upload failure report', () => {
+    const IEP_ID = 'iep-1796754080149-45wt0t6lya5';
+    const REPORT = {
+        operation: 'reportUploadFailure',
+        childId: OWNED_CHILD_ID,
+        iepId: IEP_ID,
+        failure: {
+            kind: 'network',
+            status: 0,
+            elapsedMs: 1840,
+            bytesSent: 0,
+            fileSize: 412345,
+            fileType: 'application/pdf',
+            fileReadable: false,
+            online: true,
+        },
+    };
+    const OWNED_DOCUMENT = { iepId: IEP_ID, childId: OWNED_CHILD_ID, userId: USER, status: 'PENDING_UPLOAD' };
+
+    let warn;
+    beforeEach(() => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE }).resolves({ Item: OWNED_DOCUMENT });
+        warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    const loggedLines = () => warn.mock.calls.map((args) => args.join(' '));
+    const marker = () => loggedLines().filter((line) => line.startsWith('UPLOAD_FAILED'));
+
+    test('logs one UPLOAD_FAILED line with what the browser saw', async () => {
+        const { status, body } = await call(REPORT);
+
+        expect(status).toBe(200);
+        expect(body).toEqual({ recorded: true });
+        expect(marker()).toEqual([
+            `UPLOAD_FAILED iep=${IEP_ID} docStatus=PENDING_UPLOAD kind=network status=0 elapsedMs=1840 `
+            + 'bytesSent=0 fileSize=412345 fileType=pdf fileReadable=false online=true',
+        ]);
+    });
+
+    test('reads only the named document, keyed exactly, and writes nothing', async () => {
+        await call(REPORT);
+
+        const reads = ddbMock.commandCalls(GetCommand);
+        expect(reads).toHaveLength(1);
+        expect(reads[0].args[0].input).toEqual({
+            TableName: DOCUMENTS_TABLE,
+            Key: { iepId: IEP_ID, childId: OWNED_CHILD_ID },
+        });
+        expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(s3Mock.calls()).toHaveLength(0);
+    });
+
+    // Every field is coerced, never echoed: a client could otherwise write
+    // anything (a filename, a child's name, a forged marker) into the log.
+    test('echoes nothing the client sends as free text', async () => {
+        const { status } = await call({
+            ...REPORT,
+            failure: {
+                kind: 'Nadia-IEP.pdf',
+                status: '403 Forbidden',
+                elapsedMs: -5,
+                bytesSent: 1.5,
+                fileSize: 'Nadia',
+                fileType: 'image/jpeg; name=Nadia.jpg',
+                fileReadable: 'no',
+                online: 'RECORD_FAILURE',
+                fileName: 'Nadia-IEP.pdf',
+            },
+        });
+
+        expect(status).toBe(200);
+        expect(marker()).toEqual([
+            `UPLOAD_FAILED iep=${IEP_ID} docStatus=PENDING_UPLOAD kind=unknown status=unknown `
+            + 'elapsedMs=unknown bytesSent=unknown fileSize=unknown fileType=other '
+            + 'fileReadable=unknown online=unknown',
+        ]);
+        expect(loggedLines().join('\n')).not.toMatch(/Nadia|RECORD_FAILURE|Forbidden/);
+    });
+
+    test('a report with no failure details still logs, every field unknown', async () => {
+        const { status } = await call({ ...REPORT, failure: undefined });
+
+        expect(status).toBe(200);
+        expect(marker()).toHaveLength(1);
+        expect(marker()[0]).toContain('kind=unknown status=unknown');
+    });
+
+    // docStatus is what tells "never arrived" from "arrived, but the browser
+    // lost the answer".
+    test('says when the file reached the pipeline anyway', async () => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE })
+            .resolves({ Item: { ...OWNED_DOCUMENT, status: 'PROCESSING' } });
+
+        await call(REPORT);
+
+        expect(marker()[0]).toContain('docStatus=PROCESSING');
+    });
+
+    test.each([
+        ['someone else\'s document', { Item: { ...OWNED_DOCUMENT, userId: 'someone-else' } }],
+        ['a document that does not exist', {}],
+    ])('%s -> 404, logged with the reason and no marker', async (_label, result) => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE }).resolves(result);
+
+        const { status } = await call(REPORT);
+
+        expect(status).toBe(404);
+        expect(marker()).toEqual([]);
+        expect(loggedLines().join('\n')).toContain('upload failure report: iepId is not one of the caller\'s documents');
+    });
+
+    test.each([
+        ['a malformed iepId', { iepId: 'iep-1/../x' }, /iepId is malformed/],
+        ['a missing iepId', { iepId: undefined }, /iepId is malformed/],
+        ['a childId that is not a UUID', { childId: 'child-1' }, /childId is not a UUID/],
+    ])('%s -> 400 before any read, with the reason logged', async (_label, override, reason) => {
+        const { status } = await call({ ...REPORT, ...override });
+
+        expect(status).toBe(400);
+        expect(ddbMock.calls()).toHaveLength(0);
+        expect(marker()).toEqual([]);
+        expect(loggedLines().join('\n')).toMatch(reason);
+    });
+
+    test('a failed ownership read -> 503, logged, no marker', async () => {
+        const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE })
+                .rejects(Object.assign(new Error('boom'), { name: 'ProvisionedThroughputExceededException' }));
+
+            const { status } = await call(REPORT);
+
+            expect(status).toBe(503);
+            expect(marker()).toEqual([]);
+            expect(error.mock.calls.flat().join(' ')).toContain('ProvisionedThroughputExceededException');
+        } finally {
+            error.mockRestore();
+        }
+    });
+
+    test('an unauthenticated report -> 401', async () => {
+        const response = await handler({ body: JSON.stringify(REPORT), requestContext: {} });
+
+        expect(response.statusCode).toBe(401);
+        expect(ddbMock.calls()).toHaveLength(0);
+    });
+});

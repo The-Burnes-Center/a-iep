@@ -184,6 +184,14 @@ export class LambdaFunctionStack extends cdk.Stack {
       resources: [props.iepDocumentsTable.tableArn]
     }));
 
+    // An upload failure report: one GetItem to confirm the caller owns the
+    // document the report names. No update: the report is only logged.
+    uploadS3KnowledgeAPIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['dynamodb:GetItem'],
+      resources: [props.iepDocumentsTable.tableArn]
+    }));
+
     // Ownership check for childId: one GetItem on the profiles table. No
     // write, query or scan.
     uploadS3KnowledgeAPIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({

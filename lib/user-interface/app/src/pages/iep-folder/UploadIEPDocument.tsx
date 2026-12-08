@@ -14,6 +14,7 @@ import { ApiClient } from '../../common/api-client/api-client';
 import { IEPDocumentClient } from '../../common/api-client/iep-document-client';
 import { isPlaceholderChildName } from '../../common/features';
 import { FileUploader } from '../../common/file-uploader';
+import { UploadError, buildUploadFailureReport } from '../../common/upload-failure';
 import { Utils } from '../../common/utils';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faFileAlt, faTimesCircle, faUpload } from '@fortawesome/free-solid-svg-icons';
@@ -292,18 +293,20 @@ const UploadIEPDocument: React.FC<UploadIEPDocumentProps> = ({ onUploadComplete,
     
     const uploader = new FileUploader();
     let hasError = false;
-    
+    const fileExtension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+    const fileType = mimeTypes[fileExtension];
+    let iepId: string | undefined;
+    let childId: string | undefined;
+
     try {
-      const fileExtension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
-      const fileType = mimeTypes[fileExtension];
-      
-      // Get upload URL
-      const uploadUrl = await apiClient.getUploadURL(file.name, fileType);
-      
+      const target = await apiClient.getUploadTarget(file.name, fileType);
+      iepId = target.iepId;
+      childId = target.childId;
+
       // Upload file to S3
       await uploader.upload(
         file,
-        uploadUrl,
+        target.signedUrl,
         fileType,
         (uploaded: number) => {
           const percent = Math.round((uploaded / file.size) * 100);
@@ -311,7 +314,16 @@ const UploadIEPDocument: React.FC<UploadIEPDocumentProps> = ({ onUploadComplete,
         }
       );
     } catch (error) {
-      // console.error('Upload error:', error);
+      // The PUT to S3 is the one failure the server cannot see, so the page
+      // reports it. Fire and forget: the parent's message below is the same
+      // either way, and a report that fails to send has nowhere else to go.
+      if (error instanceof UploadError && iepId && childId) {
+        const reportedIepId = iepId;
+        const reportedChildId = childId;
+        void buildUploadFailureReport(file, fileType, error.failure)
+          .then((report) => apiClient.reportUploadFailure(reportedChildId, reportedIepId, report))
+          .catch(() => undefined);
+      }
       setGlobalError(typeof error === 'string' ? error : t('upload.error.general'));
       hasError = true;
       setUploadStatus('error');
