@@ -27,6 +27,7 @@ import { AppContext } from "../../common/app-context";
 import { LanguageContext } from "../../common/language-context";
 import type { AppConfig } from "../../common/types";
 import type { SupportedLanguage } from "../../common/languages";
+import { UploadError } from "../../common/upload-failure";
 
 const Auth = vi.hoisted(() => ({ getCurrentUser: vi.fn(), fetchAuthSession: vi.fn() }));
 vi.mock("aws-amplify/auth", () => Auth);
@@ -39,12 +40,22 @@ const pdfDecrypt = vi.hoisted(() => ({ resolveEncryptedPdf: vi.fn() }));
 vi.mock("../../common/pdf-decrypt", () => pdfDecrypt);
 
 // Mocked so "the file was never uploaded" is something the tests can assert
-// directly, rather than inferring it from a disabled button. getUploadURL is
-// the first network call any upload makes.
-const iepClient = vi.hoisted(() => ({ getUploadURL: vi.fn() }));
+// directly, rather than inferring it from a disabled button. getUploadTarget
+// is the first network call any upload makes.
+const iepClient = vi.hoisted(() => ({ getUploadTarget: vi.fn(), reportUploadFailure: vi.fn() }));
 vi.mock("../../common/api-client/iep-document-client", () => ({
   IEPDocumentClient: class {
-    getUploadURL = iepClient.getUploadURL;
+    getUploadTarget = iepClient.getUploadTarget;
+    reportUploadFailure = iepClient.reportUploadFailure;
+  },
+}));
+
+// Replaced so a test can decide how the PUT to S3 ends. No other test here
+// gets that far. UploadError lives in upload-failure.ts and stays real.
+const uploader = vi.hoisted(() => ({ upload: vi.fn() }));
+vi.mock("../../common/file-uploader", () => ({
+  FileUploader: class {
+    upload = uploader.upload;
   },
 }));
 
@@ -306,7 +317,7 @@ describe("UploadIEPDocument: files larger than the pipeline can process", () => 
     expect(screen.getByTestId("upload-submit-button")).toBeDisabled();
     // ...and nothing was sent: no presigned URL was ever requested, so no
     // bytes reached S3 and no pipeline run was started.
-    expect(iepClient.getUploadURL).not.toHaveBeenCalled();
+    expect(iepClient.getUploadTarget).not.toHaveBeenCalled();
     // Refused on size alone. It never got as far as opening the file, which
     // is the whole point of checking this at the picker.
     expect(pdfDecrypt.resolveEncryptedPdf).not.toHaveBeenCalled();
@@ -322,7 +333,7 @@ describe("UploadIEPDocument: files larger than the pipeline can process", () => 
     await waitFor(() => {
       expect(screen.getByText("upload.fileError.size")).toBeInTheDocument();
     });
-    expect(iepClient.getUploadURL).not.toHaveBeenCalled();
+    expect(iepClient.getUploadTarget).not.toHaveBeenCalled();
   });
 
   test("a file exactly at the limit is still accepted", async () => {
@@ -440,7 +451,7 @@ describe("UploadIEPDocument: the file picker and its messages", () => {
     });
     expect(screen.queryByText("page-one.jpg")).not.toBeInTheDocument();
     expect(screen.getByTestId("upload-submit-button")).toBeDisabled();
-    expect(iepClient.getUploadURL).not.toHaveBeenCalled();
+    expect(iepClient.getUploadTarget).not.toHaveBeenCalled();
   });
 
   test("the format refusal replaces the supported-formats hint instead of stacking on top of it", async () => {
@@ -703,5 +714,83 @@ describe("UploadIEPDocument: controls a screen reader user reaches", () => {
     await waitFor(() => {
       expect(screen.queryByText("iep.pdf")).not.toBeInTheDocument();
     });
+  });
+});
+
+// The PUT to S3 is the one failure the server cannot see, so the page reports
+// it. What the parent sees does not change: the same general error as before.
+describe("UploadIEPDocument: a failed upload is reported", () => {
+  const CHILD_ID = "child-1";
+  const IEP_ID = "iep-1796754080149-45wt0t6lya5";
+
+  const renderSignedIn = () => {
+    Auth.fetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => "id-token", payload: {} } },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ profile: { userId: "parent-1", children: [{ childId: CHILD_ID, name: "Alex" }] } }),
+      })),
+    );
+    renderUpload();
+  };
+
+  const uploadAFile = async () => {
+    await screen.findByTestId("upload-child-badge");
+    selectFile(plainPdf("iep.pdf"));
+    await waitFor(() => expect(screen.getByTestId("upload-submit-button")).not.toBeDisabled());
+    fireEvent.click(screen.getByTestId("upload-submit-button"));
+  };
+
+  test("reports what the PUT saw against the document, and shows the parent the usual error", async () => {
+    iepClient.getUploadTarget.mockResolvedValue({ signedUrl: "https://s3.example.test/put", iepId: IEP_ID });
+    iepClient.reportUploadFailure.mockResolvedValue(undefined);
+    uploader.upload.mockRejectedValue(new UploadError({ kind: "network", status: 0, elapsedMs: 1840, bytesSent: 0 }));
+    renderSignedIn();
+
+    await uploadAFile();
+
+    await waitFor(() => expect(iepClient.reportUploadFailure).toHaveBeenCalledTimes(1));
+    expect(iepClient.reportUploadFailure).toHaveBeenCalledWith(
+      CHILD_ID,
+      IEP_ID,
+      expect.objectContaining({
+        kind: "network",
+        status: 0,
+        bytesSent: 0,
+        fileType: "application/pdf",
+        fileReadable: true,
+      }),
+    );
+    expect(await screen.findByText("upload.error.general")).toBeInTheDocument();
+  });
+
+  test("a report that cannot be sent changes nothing for the parent", async () => {
+    iepClient.getUploadTarget.mockResolvedValue({ signedUrl: "https://s3.example.test/put", iepId: IEP_ID });
+    iepClient.reportUploadFailure.mockRejectedValue(new Error("offline"));
+    uploader.upload.mockRejectedValue(new UploadError({ kind: "network", status: 0, elapsedMs: 5, bytesSent: 0 }));
+    renderSignedIn();
+
+    await uploadAFile();
+
+    expect(await screen.findByText("upload.error.general")).toBeInTheDocument();
+    await waitFor(() => expect(iepClient.reportUploadFailure).toHaveBeenCalledTimes(1));
+  });
+
+  // No document row exists when the URL request itself fails, and the server
+  // already logs that one.
+  test("a failure to get the upload URL is not reported", async () => {
+    iepClient.getUploadTarget.mockRejectedValue(new Error("Failed to get signed URL"));
+    iepClient.reportUploadFailure.mockClear();
+    renderSignedIn();
+
+    await uploadAFile();
+
+    expect(await screen.findByText("upload.error.general")).toBeInTheDocument();
+    expect(uploader.upload).not.toHaveBeenCalled();
+    expect(iepClient.reportUploadFailure).not.toHaveBeenCalled();
   });
 });

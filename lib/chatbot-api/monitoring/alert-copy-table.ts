@@ -75,6 +75,19 @@ export const ALERT_COPY = {
     unit: count('failed document', 'failed documents'),
     countsFailures: true,
   },
+  UploadNeverArrivedAlarm: {
+    severity: 'low',
+    alarmName: 'an upload never reached us',
+    symptom: 'A parent\'s upload did not arrive',
+    impact: 'The parent who tried it saw an upload error and has no summary yet. No document was processed, so the pipeline and its providers are not involved.',
+    check: [
+      'Open the IEP upload function logs and search for UPLOAD_FAILED: kind, bytesSent and fileReadable say whether the phone could not read the file or the connection dropped.',
+      'If several parents are affected at once, check the AWS Health dashboard for S3.',
+    ],
+    runbook: 'documents',
+    unit: count('upload that never arrived', 'uploads that never arrived'),
+    countsFailures: true,
+  },
   TranslationSkippedAlarm: {
     severity: 'medium',
     alarmName: 'a family got English only: a requested translation was left out',

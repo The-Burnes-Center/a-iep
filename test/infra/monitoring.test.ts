@@ -319,16 +319,41 @@ describe.each([
     expect(translationFailed).toHaveLength(1);
   });
 
-  test('document failures are counted from the record_failure log marker', () => {
-    template.hasResourceProperties('AWS::Logs::MetricFilter', {
-      FilterPattern: 'RECORD_FAILURE',
-      MetricTransformations: Match.arrayWith([
-        Match.objectLike({
-          MetricName: 'DocumentFailures',
-          MetricNamespace: ns(environment, 'Pipeline'),
-        }),
-      ]),
-    });
+  // Pin changed 2026-12-08 from the bare 'RECORD_FAILURE'. An upload that
+  // never reached S3 also goes through record_failure (step=PENDING_UPLOAD,
+  // from the pending-upload sweep), and counting it here sent whoever was on
+  // call to the provider status pages for a parent's phone failing a PUT.
+  // Both patterns were run against real marker lines with
+  // `aws logs test-metric-filter` before this pin was written.
+  const markerFilter = (metricName: string) => {
+    const filters = Object.values(template.findResources('AWS::Logs::MetricFilter'))
+      .map((r: any) => r.Properties)
+      .filter((p: any) => p.MetricTransformations?.[0]?.MetricName === metricName);
+    expect(filters).toHaveLength(1);
+    expect(filters[0].MetricTransformations[0].MetricNamespace).toBe(ns(environment, 'Pipeline'));
+    expect(JSON.stringify(filters[0].LogGroupName)).toContain('DDBServiceFunction');
+    return filters[0].FilterPattern as string;
+  };
+
+  test('document failures are counted from the record_failure log marker, uploads excluded', () => {
+    expect(markerFilter('DocumentFailures')).toBe('"RECORD_FAILURE" -"step=PENDING_UPLOAD"');
+  });
+
+  test('an upload that never arrived is counted from the same marker, and only that step', () => {
+    expect(markerFilter('UploadsNeverArrived')).toBe('"RECORD_FAILURE" "step=PENDING_UPLOAD"');
+  });
+
+  test('an upload that never arrived alarms on its own, at INFO, on every one', () => {
+    const upload = alarms.find((a) => a.AlarmName === `${namePrefix}an upload never reached us`);
+    expect(upload).toBeDefined();
+    expect(upload!.MetricName).toBe('UploadsNeverArrived');
+    expect(upload!.Threshold).toBe(1);
+    expect(upload!.AlarmDescription).toContain('[INFO]');
+    expect(upload!.AlarmDescription).toContain('UPLOAD_FAILED');
+    // The document-failure alarm still exists, on its own metric.
+    const documents = alarms.find((a) => a.MetricName === 'DocumentFailures');
+    expect(documents).toBeDefined();
+    expect(documents!.AlarmName).not.toBe(upload!.AlarmName);
   });
 
   // Deliberately reversed from this alarm's earlier form (which required

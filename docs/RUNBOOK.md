@@ -203,7 +203,8 @@ upload, read-aloud, PDF download, translation requests, document deletion).
 **Alerts:** a document failed to process; documents are failing at a named step;
 document progress is not being saved; a document has been processing for six
 hours; the check for stalled uploads stopped or cannot start; a requested
-translation was left out; "Translate it now" requests are failing.
+translation was left out; "Translate it now" requests are failing; a parent's
+upload did not arrive.
 
 **Who is affected:** the parent who uploaded the document. They see an error, a
 progress bar that does not move, or the English summary where they asked for
@@ -222,6 +223,17 @@ another language.
 error. Mark it FAILED in the IEP documents table (the status the pipeline writes
 when a step fails) so the parent can retry, then run `scripts/audit-residue.py`
 to confirm no unredacted copy was left behind.
+
+**A parent's upload did not arrive:** the browser asked for an upload link but
+the file never reached storage, so nothing was processed and no provider is
+involved. The upload page reports why: search the IEP upload function logs for
+`UPLOAD_FAILED iep=<id>`. `kind=network` with `bytesSent=0` and
+`fileReadable=false` means the phone could not read the file (often one picked
+from a cloud drive that is not saved on the phone); `fileReadable=true` points
+at the connection; `kind=http` with a `status` is storage refusing the upload,
+which is ours to fix. `docStatus` other than `PENDING_UPLOAD` means the file
+did arrive and only the browser missed the answer. No line at all means the
+page was closed before it could report.
 
 **The stalled-upload check stopped:** open the schedule in EventBridge and confirm
 it is enabled, then read the sweep function's logs.
