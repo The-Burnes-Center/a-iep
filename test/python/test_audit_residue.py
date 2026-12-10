@@ -246,6 +246,47 @@ def test_recent_failure_is_reported_and_old_one_is_not(audit_mod):
     assert f['count'] == 1 and f['detail'][0]['iepId'] == 'iep-new'
 
 
+# 2026-12-08: three uploads that never reached S3 were reported as "3
+# document(s) failed", which reads as the pipeline breaking. They are split out.
+RECENT_MIX = [
+    {'iepId': 'iep-pipeline', 'status': 'FAILED', 'failed_step': 'mistral_ocr',
+     'updated_at': iso(minutes_ago=30)},
+    {'iepId': 'iep-legacy', 'status': 'FAILED', 'updated_at': iso(minutes_ago=40)},
+    {'iepId': 'iep-lost-1', 'status': 'FAILED', 'failed_step': 'PENDING_UPLOAD',
+     'updated_at': iso(minutes_ago=195)},
+    {'iepId': 'iep-lost-2', 'status': 'FAILED', 'failed_step': 'PENDING_UPLOAD',
+     'updated_at': iso(minutes_ago=196)},
+    {'iepId': 'iep-lost-old', 'status': 'FAILED', 'failed_step': 'PENDING_UPLOAD',
+     'updated_at': iso(days_ago=3)},
+]
+
+
+def test_pipeline_failures_leave_out_uploads_that_never_arrived(audit_mod):
+    findings = []
+    audit_mod.check_recent_failures(RECENT_MIX, findings, reference=NOW)
+    f = only(findings, 'recent_failures')
+    # A row with no failed_step predates the field and is a pipeline failure.
+    assert sorted(d['iepId'] for d in f['detail']) == ['iep-legacy', 'iep-pipeline']
+
+
+def test_uploads_that_never_arrived_are_reported_on_their_own(audit_mod):
+    findings = []
+    audit_mod.check_recent_upload_failures(RECENT_MIX, findings, reference=NOW)
+    f = only(findings, 'recent_upload_failures')
+    assert f['level'] == audit_mod.WARN
+    assert sorted(d['iepId'] for d in f['detail']) == ['iep-lost-1', 'iep-lost-2']
+    assert 'never arrived' in f['message'] and 'UPLOAD_FAILED' in f['message']
+
+
+def test_only_lost_uploads_leave_the_pipeline_check_clean(audit_mod):
+    findings = []
+    lost_only = [d for d in RECENT_MIX if d.get('failed_step') == 'PENDING_UPLOAD']
+    audit_mod.check_recent_failures(lost_only, findings, reference=NOW)
+    audit_mod.check_recent_upload_failures(lost_only, findings, reference=NOW)
+    assert only(findings, 'recent_failures')['level'] is None
+    assert only(findings, 'recent_upload_failures')['count'] == 2
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 
@@ -453,3 +494,19 @@ def test_audit_end_to_end_flags_an_unreachable_row(audit_mod, staged):
     f = only(findings, 'unreachable_documents')
     assert f['level'] == 'error' and f['detail'] == ['iep-phantom']
     assert 'account' in f['message']
+
+
+def test_audit_end_to_end_reports_a_lost_upload_apart_from_pipeline_failures(audit_mod, staged):
+    # Through the real scan: if failed_step were missing from its projection,
+    # this row would land in recent_failures and the split would do nothing.
+    dynamodb, s3, sfn = staged
+    healthy_document(dynamodb)
+    dynamodb.Table(TABLE).put_item(Item={
+        'iepId': 'iep-lost', 'childId': 'child-1', 'userId': 'user-sub-1',
+        'status': 'FAILED', 'failed_step': 'PENDING_UPLOAD',
+        'createdAt': int(NOW.timestamp()), 'updated_at': iso(minutes_ago=195)})
+
+    findings = audit_mod.audit('staging', dynamodb=dynamodb, s3=s3, sfn=sfn, reference=NOW)
+
+    assert only(findings, 'recent_failures')['count'] == 0
+    assert only(findings, 'recent_upload_failures')['detail'] == [{'iepId': 'iep-lost', 'agoMin': 195}]
