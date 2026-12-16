@@ -173,6 +173,16 @@ const PIPELINE_STEP_ERROR_THRESHOLD = PIPELINE_STEP_RETRY_INVOCATIONS + 1;
 const DOCUMENT_FAILURE_ALARM_THRESHOLD = 1;
 
 /**
+ * The pending-upload sweep fails a document whose upload never reached S3 as
+ * step=PENDING_UPLOAD. Those are split out of DocumentFailures into their own
+ * alarm. Both patterns were checked against real marker lines with
+ * `aws logs test-metric-filter`; test/infra pins that they stay disjoint.
+ */
+const UPLOAD_NEVER_ARRIVED_TERM = '"step=PENDING_UPLOAD"';
+const DOCUMENT_FAILURE_FILTER_PATTERN = `"RECORD_FAILURE" -${UPLOAD_NEVER_ARRIVED_TERM}`;
+const UPLOAD_NEVER_ARRIVED_FILTER_PATTERN = `"RECORD_FAILURE" ${UPLOAD_NEVER_ARRIVED_TERM}`;
+
+/**
  * Cognito enforces its own hard, non-adjustable 5-second budget on every
  * SYNCHRONOUS trigger invocation -- verified against AWS's own Cognito
  * documentation: "You can't change this five-second timeout value." That is
@@ -634,13 +644,16 @@ export class MonitoringStack extends Construct {
     new logs.MetricFilter(this, 'DocumentFailureFilter', {
       logGroup: ddbServiceFunction.logGroup,
       // record_failure logs "RECORD_FAILURE iep=<id> step=<step>". Ids only,
-      // never document content.
-      filterPattern: logs.FilterPattern.literal('RECORD_FAILURE'),
+      // never document content. An upload that never arrived is counted
+      // apart, below: see addUploadNeverArrivedAlarm.
+      filterPattern: logs.FilterPattern.literal(DOCUMENT_FAILURE_FILTER_PATTERN),
       metricNamespace,
       metricName,
       metricValue: '1',
       defaultValue: 0,
     });
+
+    this.addUploadNeverArrivedAlarm(ddbServiceFunction, metricNamespace);
 
     // Every database failure in the pipeline, including the ones nothing else
     // can see.
@@ -752,6 +765,42 @@ export class MonitoringStack extends Construct {
       // One failed document clears 15 minutes later on its own; that parent
       // still has no summary. alert-copy.ts marks this alarm countsFailures,
       // so its Slack follow-up says "no new failures", not "resolved".
+    });
+  }
+
+  /**
+   * A parent's upload that never reached S3, failed by the pending-upload
+   * sweep as step=PENDING_UPLOAD.
+   *
+   * Counted apart from DocumentFailures because it is a different failure with
+   * a different first step. Nothing in the pipeline ran, so the provider
+   * status pages that alarm points to are no help. The 2026-12-08 prod alert
+   * was exactly this: one parent's phone failed the PUT three times, and the
+   * alert read as three documents failing to process. The cause, when there
+   * is one, is in the UPLOAD_FAILED line the upload page reports.
+   */
+  private addUploadNeverArrivedAlarm(ddbServiceFunction: lambda.Function, metricNamespace: string): void {
+    new logs.MetricFilter(this, 'UploadNeverArrivedFilter', {
+      logGroup: ddbServiceFunction.logGroup,
+      filterPattern: logs.FilterPattern.literal(UPLOAD_NEVER_ARRIVED_FILTER_PATTERN),
+      metricNamespace,
+      metricName: 'UploadsNeverArrived',
+      metricValue: '1',
+      defaultValue: 0,
+    });
+
+    this.alarm('UploadNeverArrivedAlarm', {
+      copy: ALERT_COPY.UploadNeverArrivedAlarm,
+      metric: new cloudwatch.Metric({
+        namespace: metricNamespace,
+        metricName: 'UploadsNeverArrived',
+        statistic: 'Sum',
+        period: cdk.Duration.minutes(15),
+      }),
+      // Every one, like DocumentsFailingAlarm: upload volume is low and each
+      // is a parent with no summary. Severity is low, not the threshold.
+      threshold: 1,
+      evaluationPeriods: 1,
     });
   }
 

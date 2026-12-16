@@ -3,6 +3,7 @@ import { Utils } from "../utils";
 import { AppConfig } from "../types";
 import { ProfileClient } from "./profile-client";
 import { DEFAULT_CHILD_NAME } from "../features";
+import type { UploadFailureReport } from "../upload-failure";
 
 export interface DocumentAudioResponse {
   status: string;
@@ -74,13 +75,14 @@ export class IEPDocumentClient {
   async getSignedURL(
     fileName: string,
     operation: 'upload' | 'download',
-    fileType?: string
-  ): Promise<{ signedUrl: string }> {
+    fileType?: string,
+    childIdForCall?: string
+  ): Promise<{ signedUrl: string; iepId?: string }> {
     if (operation === 'upload' && !fileType) {
       throw new Error('File type is required for upload');
     }
 
-    const childId = await this.getDefaultChildId();
+    const childId = childIdForCall ?? await this.getDefaultChildId();
     const auth = await Utils.authenticate();
 
     const response = await fetch(this.API + '/signed-url-knowledge', {
@@ -105,10 +107,34 @@ export class IEPDocumentClient {
     return data;
   }
 
-  // Get URL for uploading a file
-  async getUploadURL(fileName: string, fileType: string): Promise<string> {
-    const response = await this.getSignedURL(fileName, 'upload', fileType);
-    return response.signedUrl;
+  // Get the URL to upload a file to, the id of the document it becomes, and
+  // the child it was signed for (the one a failure report has to name)
+  async getUploadTarget(
+    fileName: string,
+    fileType: string
+  ): Promise<{ signedUrl: string; iepId?: string; childId: string }> {
+    const childId = await this.getDefaultChildId();
+    const { signedUrl, iepId } = await this.getSignedURL(fileName, 'upload', fileType, childId);
+    return { signedUrl, iepId, childId };
+  }
+
+  // Tell the server why the browser's upload to S3 failed, which it cannot
+  // see for itself. Diagnostic only: the parent's error is already on screen,
+  // so a report that cannot be sent is not worth a second one.
+  async reportUploadFailure(
+    childId: string,
+    iepId: string,
+    failure: UploadFailureReport
+  ): Promise<void> {
+    const auth = await Utils.authenticate();
+    await fetch(this.API + '/signed-url-knowledge', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + auth,
+      },
+      body: JSON.stringify({ operation: 'reportUploadFailure', childId, iepId, failure }),
+    });
   }
 
   // Get most recent processed document with its summary and sections

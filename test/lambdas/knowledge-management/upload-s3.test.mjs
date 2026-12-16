@@ -14,14 +14,16 @@
 import { jest } from '@jest/globals';
 import { mockClient } from 'aws-sdk-client-mock';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 
 const BUCKET = 'kb-bucket-test';
 const DOCUMENTS_TABLE = 'documents-test';
+const PROFILES_TABLE = 'profiles-test';
 const USER = 'user-sub-1';
 
 process.env.BUCKET = BUCKET;
 process.env.IEP_DOCUMENTS_TABLE = DOCUMENTS_TABLE;
+process.env.USER_PROFILES_TABLE = PROFILES_TABLE;
 process.env.AWS_REGION = 'us-east-1';
 process.env.AWS_ACCESS_KEY_ID = 'testing';
 process.env.AWS_SECRET_ACCESS_KEY = 'testing';
@@ -47,6 +49,15 @@ const GOOD_UPLOAD = {
     childId: '3f2b8a1e-6c4d-4e8f-9a1b-2c3d4e5f6a7b',
 };
 
+// The caller's own profile: one child, and a second child the caller also owns.
+const OWNED_CHILD_ID = GOOD_UPLOAD.childId;
+const SECOND_CHILD_ID = '9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a';
+const FOREIGN_CHILD_ID = 'aaaaaaaa-1111-4222-8333-444444444444';
+const OWNED_PROFILE = {
+    userId: USER,
+    children: [{ childId: OWNED_CHILD_ID }, { childId: SECOND_CHILD_ID }],
+};
+
 const call = async (body) => {
     const response = await handler(uploadEvent(body));
     return { status: response.statusCode, body: JSON.parse(response.body) };
@@ -56,6 +67,7 @@ beforeEach(() => {
     s3Mock.reset();
     ddbMock.reset();
     ddbMock.on(PutCommand).resolves({});
+    ddbMock.on(GetCommand).resolves({ Item: OWNED_PROFILE });
 });
 
 describe('request validation', () => {
@@ -215,16 +227,17 @@ describe('upload', () => {
         ];
 
         test('requesting an upload URL deletes nothing, even when the child already has an IEP', async () => {
-            // Whatever the table holds for this child, the handler must not even
-            // look: any read of the child's documents is the first half of a delete.
-            ddbMock.onAnyCommand().resolves({
+            // Whatever the documents table holds for this child, the handler must
+            // not even look: any read of the child's documents is the first half of
+            // a delete. The only reads allowed are the profile GetItem and the put.
+            ddbMock.on(QueryCommand).resolves({
                 Items: [{ iepId: 'iep-old', childId: GOOD_UPLOAD.childId, userId: USER, status: 'PROCESSED' }],
             });
 
             const { status } = await call(GOOD_UPLOAD);
 
             expect(status).toBe(200);
-            expect(touchedStorage()).toEqual(['PutCommand']);
+            expect(touchedStorage()).toEqual(['GetCommand', 'PutCommand']);
         });
 
         test('the only write is the new PENDING_UPLOAD row', async () => {
@@ -243,7 +256,7 @@ describe('upload', () => {
             const { status } = await call(GOOD_UPLOAD);
 
             expect(status).toBe(503);
-            expect(touchedStorage()).toEqual(['PutCommand']);
+            expect(touchedStorage()).toEqual(['GetCommand', 'PutCommand']);
             expect(s3Mock.calls()).toHaveLength(0);
         });
 
@@ -255,7 +268,7 @@ describe('upload', () => {
 
             expect(s3Mock.calls()).toHaveLength(0);
             expect(ddbMock.commandCalls(PutCommand)).toHaveLength(2);
-            expect(touchedStorage().every((name) => name === 'PutCommand')).toBe(true);
+            expect(touchedStorage().filter((name) => name !== 'GetCommand' && name !== 'PutCommand')).toEqual([]);
         });
     });
 
@@ -264,6 +277,108 @@ describe('upload', () => {
         const { status, body } = await call(GOOD_UPLOAD);
         expect(status).toBe(503);
         expect(body.error).toContain('Failed');
+    });
+});
+
+// The childId in the body is client-supplied, so it is only trusted when the
+// caller's own profile lists it. Every refusal here writes nothing and signs
+// nothing, and none of them echoes the childId into the log.
+describe('child ownership', () => {
+    test('an owned child -> 200, presigned, and the record is written', async () => {
+        const { status, body } = await call({ ...GOOD_UPLOAD, childId: SECOND_CHILD_ID });
+        expect(status).toBe(200);
+        expect(body.signedUrl).toBeTruthy();
+
+        const puts = ddbMock.commandCalls(PutCommand);
+        expect(puts).toHaveLength(1);
+        expect(puts[0].args[0].input.Item.childId).toBe(SECOND_CHILD_ID);
+        expect(puts[0].args[0].input.Item.userId).toBe(USER);
+    });
+
+    test('reads only the caller\'s own profile, keyed by the JWT subject', async () => {
+        await call(GOOD_UPLOAD);
+
+        const gets = ddbMock.commandCalls(GetCommand);
+        expect(gets).toHaveLength(1);
+        // Strongly consistent: a child added seconds ago must already count.
+        expect(gets[0].args[0].input).toEqual({ TableName: PROFILES_TABLE, Key: { userId: USER }, ConsistentRead: true });
+    });
+
+    test('a child the caller does not list -> 404, nothing written or signed', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { status, body } = await call({ ...GOOD_UPLOAD, childId: FOREIGN_CHILD_ID });
+            expect(status).toBe(404);
+            expect(body.message).toBe('Child not found');
+            expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+            expect(s3Mock.calls()).toHaveLength(0);
+
+            const line = warn.mock.calls.flat().join(' ');
+            expect(line).toMatch(/not one of the caller/);
+            expect(line).not.toContain(FOREIGN_CHILD_ID);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    test('a caller with no profile item -> 404, nothing written or signed', async () => {
+        ddbMock.on(GetCommand).resolves({});
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { status } = await call(GOOD_UPLOAD);
+            expect(status).toBe(404);
+            expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+            expect(s3Mock.calls()).toHaveLength(0);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    test.each([
+        ['no children attribute', { userId: USER }],
+        ['children is not a list', { userId: USER, children: 'Ejemplo' }],
+        ['children is an empty list', { userId: USER, children: [] }],
+        ['a child entry with no childId', { userId: USER, children: [{ name: 'x' }, null] }],
+    ])('profile with %s -> 404', async (_label, Item) => {
+        ddbMock.on(GetCommand).resolves({ Item });
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const { status } = await call(GOOD_UPLOAD);
+            expect(status).toBe(404);
+            expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    // A profile fault is the service's failure. It must not read as "not your
+    // child" (a 404), and must not fall through to a signed URL.
+    test('a profile read that throws -> 503, nothing written or signed', async () => {
+        ddbMock.on(GetCommand).rejects(Object.assign(
+            new Error(`ProvisionedThroughputExceededException on ${PROFILES_TABLE}`),
+            { name: 'ProvisionedThroughputExceededException' },
+        ));
+        const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            const { status, body } = await call(GOOD_UPLOAD);
+            expect(status).toBe(503);
+            expect(body).toEqual({ error: 'Service unavailable' });
+            expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+            expect(s3Mock.calls()).toHaveLength(0);
+
+            const line = error.mock.calls.flat().join(' ');
+            expect(line).toContain('ProvisionedThroughputExceededException');
+            expect(line).not.toContain(PROFILES_TABLE);
+        } finally {
+            error.mockRestore();
+        }
+    });
+
+    test('download never reads the profile table', async () => {
+        const key = `${USER}/${OWNED_CHILD_ID}/iep-1/report.pdf`;
+        const { status } = await call({ fileName: key, operation: 'download', childId: FOREIGN_CHILD_ID });
+        expect(status).toBe(200);
+        expect(ddbMock.calls()).toHaveLength(0);
     });
 });
 
@@ -414,5 +529,158 @@ describe('request hardening', () => {
         } finally {
             warn.mockRestore();
         }
+    });
+});
+
+// The browser PUTs straight to S3, so when that PUT fails the server never
+// hears why. 2026-12-08: a parent's upload failed three times in prod and the
+// only trace was a CORS preflight in CloudTrail. The upload page now reports
+// what it saw, and this is the one line that records it.
+describe('upload failure report', () => {
+    const IEP_ID = 'iep-1796754080149-45wt0t6lya5';
+    const REPORT = {
+        operation: 'reportUploadFailure',
+        childId: OWNED_CHILD_ID,
+        iepId: IEP_ID,
+        failure: {
+            kind: 'network',
+            status: 0,
+            elapsedMs: 1840,
+            bytesSent: 0,
+            fileSize: 412345,
+            fileType: 'application/pdf',
+            fileReadable: false,
+            online: true,
+        },
+    };
+    const OWNED_DOCUMENT = { iepId: IEP_ID, childId: OWNED_CHILD_ID, userId: USER, status: 'PENDING_UPLOAD' };
+
+    let warn;
+    beforeEach(() => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE }).resolves({ Item: OWNED_DOCUMENT });
+        warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    const loggedLines = () => warn.mock.calls.map((args) => args.join(' '));
+    const marker = () => loggedLines().filter((line) => line.startsWith('UPLOAD_FAILED'));
+
+    test('logs one UPLOAD_FAILED line with what the browser saw', async () => {
+        const { status, body } = await call(REPORT);
+
+        expect(status).toBe(200);
+        expect(body).toEqual({ recorded: true });
+        expect(marker()).toEqual([
+            `UPLOAD_FAILED iep=${IEP_ID} docStatus=PENDING_UPLOAD kind=network status=0 elapsedMs=1840 `
+            + 'bytesSent=0 fileSize=412345 fileType=pdf fileReadable=false online=true',
+        ]);
+    });
+
+    test('reads only the named document, keyed exactly, and writes nothing', async () => {
+        await call(REPORT);
+
+        const reads = ddbMock.commandCalls(GetCommand);
+        expect(reads).toHaveLength(1);
+        expect(reads[0].args[0].input).toEqual({
+            TableName: DOCUMENTS_TABLE,
+            Key: { iepId: IEP_ID, childId: OWNED_CHILD_ID },
+        });
+        expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(s3Mock.calls()).toHaveLength(0);
+    });
+
+    // Every field is coerced, never echoed: a client could otherwise write
+    // anything (a filename, a child's name, a forged marker) into the log.
+    test('echoes nothing the client sends as free text', async () => {
+        const { status } = await call({
+            ...REPORT,
+            failure: {
+                kind: 'Nadia-IEP.pdf',
+                status: '403 Forbidden',
+                elapsedMs: -5,
+                bytesSent: 1.5,
+                fileSize: 'Nadia',
+                fileType: 'image/jpeg; name=Nadia.jpg',
+                fileReadable: 'no',
+                online: 'RECORD_FAILURE',
+                fileName: 'Nadia-IEP.pdf',
+            },
+        });
+
+        expect(status).toBe(200);
+        expect(marker()).toEqual([
+            `UPLOAD_FAILED iep=${IEP_ID} docStatus=PENDING_UPLOAD kind=unknown status=unknown `
+            + 'elapsedMs=unknown bytesSent=unknown fileSize=unknown fileType=other '
+            + 'fileReadable=unknown online=unknown',
+        ]);
+        expect(loggedLines().join('\n')).not.toMatch(/Nadia|RECORD_FAILURE|Forbidden/);
+    });
+
+    test('a report with no failure details still logs, every field unknown', async () => {
+        const { status } = await call({ ...REPORT, failure: undefined });
+
+        expect(status).toBe(200);
+        expect(marker()).toHaveLength(1);
+        expect(marker()[0]).toContain('kind=unknown status=unknown');
+    });
+
+    // docStatus is what tells "never arrived" from "arrived, but the browser
+    // lost the answer".
+    test('says when the file reached the pipeline anyway', async () => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE })
+            .resolves({ Item: { ...OWNED_DOCUMENT, status: 'PROCESSING' } });
+
+        await call(REPORT);
+
+        expect(marker()[0]).toContain('docStatus=PROCESSING');
+    });
+
+    test.each([
+        ['someone else\'s document', { Item: { ...OWNED_DOCUMENT, userId: 'someone-else' } }],
+        ['a document that does not exist', {}],
+    ])('%s -> 404, logged with the reason and no marker', async (_label, result) => {
+        ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE }).resolves(result);
+
+        const { status } = await call(REPORT);
+
+        expect(status).toBe(404);
+        expect(marker()).toEqual([]);
+        expect(loggedLines().join('\n')).toContain('upload failure report: iepId is not one of the caller\'s documents');
+    });
+
+    test.each([
+        ['a malformed iepId', { iepId: 'iep-1/../x' }, /iepId is malformed/],
+        ['a missing iepId', { iepId: undefined }, /iepId is malformed/],
+        ['a childId that is not a UUID', { childId: 'child-1' }, /childId is not a UUID/],
+    ])('%s -> 400 before any read, with the reason logged', async (_label, override, reason) => {
+        const { status } = await call({ ...REPORT, ...override });
+
+        expect(status).toBe(400);
+        expect(ddbMock.calls()).toHaveLength(0);
+        expect(marker()).toEqual([]);
+        expect(loggedLines().join('\n')).toMatch(reason);
+    });
+
+    test('a failed ownership read -> 503, logged, no marker', async () => {
+        const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            ddbMock.on(GetCommand, { TableName: DOCUMENTS_TABLE })
+                .rejects(Object.assign(new Error('boom'), { name: 'ProvisionedThroughputExceededException' }));
+
+            const { status } = await call(REPORT);
+
+            expect(status).toBe(503);
+            expect(marker()).toEqual([]);
+            expect(error.mock.calls.flat().join(' ')).toContain('ProvisionedThroughputExceededException');
+        } finally {
+            error.mockRestore();
+        }
+    });
+
+    test('an unauthenticated report -> 401', async () => {
+        const response = await handler({ body: JSON.stringify(REPORT), requestContext: {} });
+
+        expect(response.statusCode).toBe(401);
+        expect(ddbMock.calls()).toHaveLength(0);
     });
 });

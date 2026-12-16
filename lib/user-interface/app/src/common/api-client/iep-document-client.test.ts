@@ -208,3 +208,48 @@ describe("requestTranslation failure answers", () => {
     expect(readBody).not.toHaveBeenCalled();
   });
 });
+
+describe("IEPDocumentClient upload failure report", () => {
+  const REPORT = {
+    kind: "network" as const,
+    status: 0,
+    elapsedMs: 1840,
+    bytesSent: 0,
+    fileSize: 412345,
+    fileType: "application/pdf",
+    fileReadable: false,
+    online: true,
+  };
+
+  beforeEach(() => {
+    fetchMock.mockImplementation(async () => jsonResponse(200, { recorded: true }));
+  });
+
+  test("posts the report to the upload endpoint, signed in, naming the document", async () => {
+    await new IEPDocumentClient(appConfig).reportUploadFailure(CHILD_ID, IEP_ID, REPORT);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`${API_BASE}/signed-url-knowledge`);
+    expect(init.method).toBe("POST");
+    expect(init.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(JSON.parse(init.body)).toEqual({
+      operation: "reportUploadFailure",
+      childId: CHILD_ID,
+      iepId: IEP_ID,
+      failure: REPORT,
+    });
+  });
+
+  test("returns the iepId with the upload URL, so a failure can be reported against it", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith("/profile")
+        ? jsonResponse(200, { profile: { children: [{ childId: CHILD_ID }] } })
+        : jsonResponse(200, { signedUrl: "https://s3.example.test/put", iepId: IEP_ID }),
+    );
+
+    const target = await new IEPDocumentClient(appConfig).getUploadTarget("iep.pdf", "application/pdf");
+
+    expect(target).toEqual({ signedUrl: "https://s3.example.test/put", iepId: IEP_ID, childId: CHILD_ID });
+  });
+});

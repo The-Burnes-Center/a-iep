@@ -72,6 +72,10 @@ STATUSLESS_AFTER_MIN = 15
 # one finished means the cleanup did not complete.
 SUPERSEDED_AFTER_MIN = 60
 RECENT_FAILURE_HOURS = 24
+# The step the pending-upload sweep records when the browser's PUT never
+# reached S3. Nothing in the pipeline ran for those, so they are reported
+# apart from pipeline failures, the same split the alarms make.
+UPLOAD_NEVER_ARRIVED_STEP = 'PENDING_UPLOAD'
 
 ERROR, WARN = 'error', 'warn'
 
@@ -138,7 +142,7 @@ def scan_documents(dynamodb, table_name):
     """Every document row, metadata only. No content attributes are read."""
     table = dynamodb.Table(table_name)
     projection = ('iepId,childId,userId,createdAt,updated_at,#s,current_step,'
-                  'contentS3Reference')
+                  'failed_step,contentS3Reference')
     items, start_key = [], None
     while True:
         kwargs = {'ProjectionExpression': projection,
@@ -396,15 +400,27 @@ def check_orphaned_artifacts(objects, docs, findings):
     })
 
 
-def check_recent_failures(docs, findings, reference=None):
-    """Documents that failed in the last day. Informational, not a defect."""
+def _failed_in_window(docs, reference, is_upload):
     recent = []
     for d in docs:
         if d.get('status') != 'FAILED':
             continue
+        if (d.get('failed_step') == UPLOAD_NEVER_ARRIVED_STEP) != is_upload:
+            continue
         age = age_minutes(d.get('updated_at'), reference)
         if age is not None and age < RECENT_FAILURE_HOURS * 60:
             recent.append({'iepId': d['iepId'], 'agoMin': round(age)})
+    return recent
+
+
+def check_recent_failures(docs, findings, reference=None):
+    """Documents the pipeline failed in the last day. Informational, not a defect.
+
+    Uploads that never arrived are left to check_recent_upload_failures: on
+    2026-12-08 three of them read here as three documents failing to process,
+    when no document had been processed at all.
+    """
+    recent = _failed_in_window(docs, reference, is_upload=False)
     findings.append({
         'check': 'recent_failures',
         'level': WARN if recent else None,
@@ -413,6 +429,26 @@ def check_recent_failures(docs, findings, reference=None):
         'message': (f"{len(recent)} document(s) failed in the last "
                     f"{RECENT_FAILURE_HOURS}h"
                     if recent else f'no failures in the last {RECENT_FAILURE_HOURS}h'),
+    })
+
+
+def check_recent_upload_failures(docs, findings, reference=None):
+    """Uploads that never reached S3 in the last day. Informational, not a defect.
+
+    The sweep fails these closed, so there is never anything to clean up. The
+    cause, when the page could report one, is the UPLOAD_FAILED line in the
+    upload function's logs.
+    """
+    recent = _failed_in_window(docs, reference, is_upload=True)
+    findings.append({
+        'check': 'recent_upload_failures',
+        'level': WARN if recent else None,
+        'count': len(recent),
+        'detail': recent[:10],
+        'message': (f"{len(recent)} upload(s) never arrived in the last "
+                    f"{RECENT_FAILURE_HOURS}h (nothing was processed; see "
+                    "UPLOAD_FAILED in the upload logs)"
+                    if recent else f'no lost uploads in the last {RECENT_FAILURE_HOURS}h'),
     })
 
 
@@ -469,6 +505,7 @@ def audit(env, dynamodb=None, s3=None, sfn=None, reference=None):
     check_superseded_documents(docs, findings, reference)
     check_orphaned_artifacts(objects, docs, findings)
     check_recent_failures(docs, findings, reference)
+    check_recent_upload_failures(docs, findings, reference)
     check_long_running_executions(sfn, res['state_machine'], findings, reference)
     return findings
 
