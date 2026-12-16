@@ -5,17 +5,18 @@
  * child id the new profile does not have, and the upload was refused before
  * it asked for an upload link.
  *
- * These replay that sequence through the real useActiveChild and a QueryClient
- * with the app's own five-minute staleTime, and assert which child the screen
- * would upload for.
+ * These replay that sequence through a reader of the shared ['profile'] query
+ * (the key every profile reader in the app uses) and a QueryClient with the
+ * app's own five-minute staleTime, and assert which account's child the
+ * screen would see.
  */
 import { describe, expect, test, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useClearCacheOnSignOut } from "./use-clear-cache-on-sign-out";
-import { useActiveChild } from "./use-active-child";
 import { PROFILE_QUERY_KEY } from "./use-language-preference";
+import { ApiClient } from "../api-client/api-client";
 
 const authState = { current: { authenticated: true } };
 vi.mock("../auth-provider", () => ({ useAuth: () => authState.current }));
@@ -37,9 +38,14 @@ function Reset() {
   useClearCacheOnSignOut();
   return null;
 }
+type Profile = { children: Array<{ childId: string }> };
+/** Reads the profile the way the app's screens do: the shared, cached query. */
 function ActiveChildId() {
-  const { childId, isLoading } = useActiveChild();
-  return <p>{isLoading ? "loading" : `uploads for ${childId}`}</p>;
+  const { data, isLoading } = useQuery({
+    queryKey: PROFILE_QUERY_KEY,
+    queryFn: () => new ApiClient({} as never).profile.getProfile() as Promise<Profile>,
+  });
+  return <p>{isLoading || !data ? "loading" : `uploads for ${data.children[0].childId}`}</p>;
 }
 
 function mount(withReset: boolean) {
