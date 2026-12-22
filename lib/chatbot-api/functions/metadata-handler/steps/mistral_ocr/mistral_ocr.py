@@ -360,7 +360,14 @@ def _ocr_uploaded_file(file_id, headers, api_key, deadline):
         logger.info(f"Successfully obtained signed URL for file ID: {file_id}")
     except Exception as e:
         logger.error(f"Error getting signed URL from Mistral: {str(e)}")
-        return {"error": f"Error getting signed URL from Mistral: {str(e)}", "status_code": _http_status_code(e)}
+        # Marked retryable whatever the status. This call names a file id
+        # Mistral handed us a moment ago, so a 4xx here says nothing about
+        # the document: staging saw a 404 one second after a successful
+        # upload, the 4xx rule read it as "Mistral rejected the file", and
+        # the document failed without a single retry. The retry re-uploads
+        # (the cleanup below deletes this file id), so it gets a fresh one.
+        return {"error": f"Error getting signed URL from Mistral: {str(e)}",
+                "status_code": _http_status_code(e), "retryable": True}
     
     # Step 3: Process the document with Mistral OCR API using the signed URL
     try:

@@ -392,6 +392,41 @@ def test_outer_catch_all_never_logs_the_rejected_value(handler_module, monkeypat
     assert 'Exception' in logged  # the class name survives
 
 
+@pytest.mark.parametrize('status_code', [404, 400, 403])
+def test_a_4xx_at_the_signed_url_step_is_marked_retryable(
+        mistral_ocr_module, monkeypatch, status_code):
+    # Staging, 21 Dec 2026: the upload succeeded and the signed-URL GET for
+    # that same file id came back 404 a second later. That says nothing
+    # about the document, so it must not be classed as a permanent failure.
+    with mock_aws():
+        _wire_s3_object()
+        fake_requests = _RecordingRequests([
+            _FakeResponse({'id': 'file-1'}),                 # upload succeeds
+            _FakeResponse({}, status_code=status_code),      # signed url refused
+        ])
+        monkeypatch.setattr(mistral_ocr_module, 'requests', fake_requests)
+
+        result = mistral_ocr_module.process_document_with_mistral_ocr(BUCKET, KEY)
+
+    assert result['status_code'] == status_code
+    assert result['retryable'] is True
+
+
+def test_a_4xx_from_the_ocr_call_is_not_marked_retryable(mistral_ocr_module, monkeypatch):
+    with mock_aws():
+        _wire_s3_object()
+        fake_requests = _RecordingRequests([
+            _FakeResponse({'id': 'file-1'}),
+            _FakeResponse({'url': 'https://signed.example/x'}),
+            _FakeResponse({}, status_code=400),
+        ])
+        monkeypatch.setattr(mistral_ocr_module, 'requests', fake_requests)
+
+        result = mistral_ocr_module.process_document_with_mistral_ocr(BUCKET, KEY)
+
+    assert not result.get('retryable')
+
+
 # ---------------------------------------------------------------------------
 # handler.py's half of "stop retrying a permanent OCR failure": which
 # exception class it raises for a given status_code, which is what
@@ -434,6 +469,28 @@ def test_429_and_5xx_and_no_status_all_stay_on_the_retryable_path(
     # A bare Exception, specifically NOT the permanent-failure subclass: the
     # state machine's States.ALL retrier (not the zero-attempt one) must
     # catch this.
+    assert type(exc_info.value) is Exception
+    assert not isinstance(exc_info.value, handler_module.OcrClientError)
+
+
+def test_a_signed_url_404_stays_on_the_retryable_path(handler_module, monkeypatch):
+    # The real error string from the staging failure, flagged retryable by
+    # the signed-URL step. Before the fix this raised OcrClientError, which
+    # the state machine retries zero times.
+    monkeypatch.setattr(
+        handler_module, 'process_document_with_mistral_ocr',
+        lambda bucket, key: {
+            'error': 'Error getting signed URL from Mistral: 404 Client Error: '
+                     'Not Found for url: https://api.mistral.ai/v1/files/f-1/url?expiry=24',
+            'status_code': 404, 'retryable': True})
+
+    event = {
+        'iep_id': 'iep-1', 'user_id': 'user-1', 'child_id': 'child-1',
+        's3_bucket': BUCKET, 's3_key': KEY,
+    }
+    with pytest.raises(Exception) as exc_info:
+        handler_module.lambda_handler(event, None)
+
     assert type(exc_info.value) is Exception
     assert not isinstance(exc_info.value, handler_module.OcrClientError)
 

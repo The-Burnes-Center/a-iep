@@ -114,7 +114,10 @@ def lambda_handler(event, context):
         if "error" in ocr_result:
             error_message = f"OCR processing failed: {ocr_result['error']}"
             print(error_message)
-            if _is_permanent_ocr_failure(ocr_result.get('status_code')):
+            # "retryable" overrides the status: a 4xx that is about our own
+            # request, not the file (see the signed-URL step in mistral_ocr.py).
+            if not ocr_result.get('retryable') \
+                    and _is_permanent_ocr_failure(ocr_result.get('status_code')):
                 raise OcrClientError(error_message)
             raise Exception(error_message)
         
